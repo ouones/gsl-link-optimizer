@@ -17,7 +17,7 @@
    - **路由层**：默认路由 `initcwnd 32 initrwnd 32` 加速首屏与视频起播。
    - **网卡中断层**：单队列多核主机开启 RPS/RFS 软中断分担。
    - **代理应用层**：先备份再修改、配置校验后重启（双向 TCP Fast Open、`realm` 零拷贝大管道、`sing-box` 去多余 `sniff`、日志降级、UDP 分片、Go GC 与进程优先级调优）。
-4. **优化前后对比 + 3 分钟 MTR 稳定性验证**：输出完整前后指标对比表，并跑满 3 分钟（180 包）MTR 逐跳丢包测试与反向连续检测。
+4. **优化前后对比 + 真实业务稳定性验证**：输出完整前后吞吐/起速对比表，执行**满载延迟膨胀测试（空载 vs 满载 P95/抖动）**与 **30 秒 UDP 抖动/丢包测试**（兼容 LXC、不受 ICMP 限速干扰）；仅在出现异常丢包或用户指定时才执行长 MTR 逐跳排障。
 
 ## 目录结构
 
@@ -44,4 +44,4 @@ git clone https://github.com/ouones/gsl-link-optimizer.git ~/.agents/skills/gsl-
 
 ### 使用示例
 在对话中向你的 AI Agent 提供两台服务器的 SSH 信息后直接触发：
-> 我有两台机器：中转机 `ssh relay-jp`，落地机 `ssh landing-us`，走 GSL 链路，中转用 realm、落地用 sing-box SS。请使用 `gsl-link-optimizer` skill 帮我优化整条链路并输出前后对比和 3 分钟 MTR 报告。
+> 我有两台机器：中转机 `ssh relay-jp`，落地机 `ssh landing-us`，走 GSL 链路，中转用 realm、落地用 sing-box SS。请使用 `gsl-link-optimizer` skill 帮我优化整条链路并输出前后对比、满载延迟膨胀与 UDP 抖动报告。

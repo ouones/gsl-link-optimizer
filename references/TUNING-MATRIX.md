@@ -132,7 +132,37 @@ Environment="GOMEMLIMIT=1400MiB"
 ```
 (Scale `GOMEMLIMIT` to ~70% of total RAM.)
 
-## 6. Intentionally Avoided Tweaks
+## 6. Verification Commands & Pass Thresholds
+
+### Under-Load Latency / Bufferbloat Test (Run on Relay while Landing serves `iperf3 -s -D`)
+```sh
+iperf3 -c <LANDING_IP> -p 5201 -R -P 4 -t 15 >/dev/null 2>&1 &
+sleep 2
+ping -c 60 -i 0.2 <LANDING_IP> | awk '
+  /time=/ {
+    sub(/.*time=/, ""); sub(/ ms.*/, "");
+    vals[++n] = $1; sum += $1;
+  }
+  END {
+    if (n == 0) { print "no samples"; exit 1 }
+    # sort vals for P95
+    for (i = 1; i <= n; i++)
+      for (j = i + 1; j <= n; j++)
+        if (vals[i] > vals[j]) { t = vals[i]; vals[i] = vals[j]; vals[j] = t }
+    p95 = vals[int(n * 0.95) > 0 ? int(n * 0.95) : 1];
+    printf "loaded samples=%d avg=%.2fms min=%.2fms p95=%.2fms max=%.2fms\n", n, sum/n, vals[1], p95, vals[n];
+  }'
+wait
+```
+**Healthy target**: Loaded `avg - idle_avg < 15ms` and `P95 - idle_avg < 25ms`. Larger spikes indicate bufferbloat or upstream congestion.
+
+### 30s UDP Jitter & Loss Test (QUIC / Voice / Gaming Fidelity)
+```sh
+iperf3 -c <LANDING_IP> -p 5201 -u -b 50M -R -t 30
+```
+**Healthy target**: `Jitter < 2.0 ms`, `Lost/Total < 0.5%`. (Note: If the Relay is a low-CPU container, `-b 50M` is safer than saturating 100% of link bandwidth with UDP.)
+
+## 7. Intentionally Avoided Tweaks
 
 - **Third-party / unofficial kernels (BBRv3 mods, LotServer)**: Unnecessary on clean 0%-loss GSL paths and introduces stability/security risk.
 - **MPTCP on single-NIC/single-path servers**: Zero throughput gain; middleboxes frequently drop MPTCP options.
