@@ -13,18 +13,44 @@ Reference material for [`SKILL.md`](../SKILL.md). Consult during Step 1 and Step
 | `mtr` (ICMP raw socket) | Works | May fail (`Invalid argument`); run `mtr` from KVM side + `ping` from LXC |
 | User-space proxy tuning (`realm`, `sing-box`) | Full control | Full control (note `Nice=-10` may be ignored by LXC) |
 
-## 2. BDP & Buffer Sizing (Memory-Safe)
+## 2. Bandwidth-Tier & Policer Profile Matrix
 
 Compute Bandwidth-Delay Product: `BDP (bytes) = Bandwidth (bps) * RTT (s) / 8`.  
-Target `tcp_rmem` / `tcp_wmem` max at `2x–3x BDP`, capped for RAM safety:
+Size buffers and pacing to **both** host RAM and port bandwidth tier — oversized 64 MB one-click BBR templates on a 100M–200M policed port cause BBRv1 to overshoot the carrier's token-bucket policer and trigger thousands of retransmits.
 
-| Host RAM | Recommended Max (`rmem_max` / `wmem_max` / `tcp_rmem` max / `tcp_wmem` max) |
-| --- | --- |
-| `<= 512 MB` | `8 MB` (`8388608`) or `16 MB` (`16777216`) |
-| `1 GB – 2 GB` | `32 MB` (`33554432`) — supports >3 Gbps single-flow at 80–100ms RTT safely |
-| `>= 4 GB` | `64 MB` (`67108864`) |
+| Port Tier | Egress Qdisc | `rmem`/`wmem` Max | `tcp_notsent_lowat` | Route `initcwnd`/`initrwnd` | 30s UDP Test `-b` |
+| --- | --- | --- | --- | --- | --- |
+| `<= 100 Mbps` (or policed) | `cake bandwidth 96mbit rtt <RTT>ms` | `16 MB` (`16777216`) | `65536` (64 KB) | `20` | `30M` |
+| `200 – 500 Mbps` (policed) | `cake bandwidth <96% cap> rtt <RTT>ms` | `16–32 MB` | `65536–131072` | `24–32` | `50M` |
+| `>= 1 Gbps` (unthrottled) | `fq` | `32 MB` (1–2G RAM) / `64 MB` (4G+ RAM) | `131072` (128 KB) | `32` | `50M–100M` |
 
-Keep default initial `tcp_rmem` (`4096 131072 <max>`) and `tcp_wmem` (`4096 65536 <max>`) modest so idle connections do not waste memory.
+RAM safety cap: on `<= 512 MB` hosts, cap `rmem`/`wmem` max at `8–16 MB` regardless of port tier. Keep default initial `tcp_rmem` (`4096 131072 <max>`) and `tcp_wmem` (`4096 65536 <max>`) modest so idle connections do not waste memory. Always set `net.ipv4.tcp_ecn = 2` (passive) rather than active `1` across multi-carrier trans-Pacific paths.
+
+### Rate-Limited / Policed Port Shaping (CAKE + Fallback)
+
+Apply immediately on `<PRIMARY_IFACE>` (example: 100M port at 130ms RTT -> shape to `96mbit`):
+```sh
+modprobe sch_cake 2>/dev/null || true
+tc qdisc replace dev <PRIMARY_IFACE> root cake bandwidth 96mbit rtt 130ms besteffort dual-srchost nat \
+  || tc qdisc replace dev <PRIMARY_IFACE> root fq maxrate 96mbit
+```
+
+Universal reboot persistence via `/etc/systemd/system/gsl-nic-tuning.service` (works across `ifupdown`, `systemd-networkd`, and `NetworkManager`):
+```ini
+[Unit]
+Description=Persist GSL egress qdisc, route initcwnd, and RPS/RFS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c "ip route change <DEFAULT_ROUTE_PREFIX> initcwnd <CWND> initrwnd <CWND> || true; tc qdisc replace dev <PRIMARY_IFACE> root <QDISC_ARGS>"
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+Enable with `systemctl daemon-reload && systemctl enable gsl-nic-tuning.service`.
 
 ## 3. Layer 1 — Persistent Kernel Template (KVM, 2 GB RAM Example)
 
@@ -158,12 +184,14 @@ wait
 
 ### 30s UDP Jitter & Loss Test (QUIC / Voice / Gaming Fidelity)
 ```sh
-iperf3 -c <LANDING_IP> -p 5201 -u -b 50M -R -t 30
+# Scale -b to ~30%-40% of port bandwidth (e.g., 30M for 100M port, 50M-100M for 500M+/1G+)
+iperf3 -c <LANDING_IP> -p 5201 -u -b <RATE> -R -t 30
 ```
-**Healthy target**: `Jitter < 2.0 ms`, `Lost/Total < 0.5%`. (Note: If the Relay is a low-CPU container, `-b 50M` is safer than saturating 100% of link bandwidth with UDP.)
+**Healthy target**: `Jitter < 2.0 ms`, `Lost/Total < 0.5%`.
 
 ## 7. Intentionally Avoided Tweaks
 
+- **Oversized one-click BBR buffers (64 MB / 128 MB) & active `tcp_ecn = 1` on `<= 200M` ports**: Wastes RAM, worsens bufferbloat, and causes BBRv1 to slam into ISP policers with massive retransmit storms.
 - **Third-party / unofficial kernels (BBRv3 mods, LotServer)**: Unnecessary on clean 0%-loss GSL paths and introduces stability/security risk.
 - **MPTCP on single-NIC/single-path servers**: Zero throughput gain; middleboxes frequently drop MPTCP options.
 - **Forcing `nf_conntrack` tuning when unused**: If `lsmod | grep conntrack` is empty, leave it unloaded — no conntrack overhead is the fastest state.

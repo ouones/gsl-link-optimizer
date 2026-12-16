@@ -42,8 +42,9 @@ Measure the live link between Relay and Landing **before** applying changes:
    - 1-stream for 6–10s: record **0.00–1.00s ramp-up**, steady-state bitrate, and retransmits.
    - 4-stream (`-P 4`) for 6–10s: record **0.00–1.00s ramp-up**, steady-state aggregate bitrate, and retransmits.
    - Clean up the temporary `iperf3` server immediately after testing.
-3. **Bottleneck Diagnosis**:
-   - Compare single-stream ceiling against `tcp_rmem` on the receiver (`effective_win / RTT`). If single-stream flatlines with 0 retransmits while 4-stream scales linearly, note the receiver window cap (common on LXC relays).
+3. **Bottleneck & Policer Diagnosis**:
+   - **Receiver window cap**: Compare single-stream ceiling against receiver `tcp_rmem` (`effective_win / RTT`). If 1-stream flatlines with ~0 retransmits while 4-stream scales linearly, note the receiver window cap (common on LXC relays).
+   - **ISP / Hypervisor Policer detection**: If sender bitrate exceeds receiver bitrate by >10% with heavy retransmits (hundreds/thousands) while RTT barely rises, OR the port has a known rate cap (e.g., 100M–500M), flag the host for the **Rate-Limited / CAKE Shaping branch** in [`references/TUNING-MATRIX.md`](references/TUNING-MATRIX.md).
    - Check all four layers in [`references/TUNING-MATRIX.md`](references/TUNING-MATRIX.md) so no layer is missed in Step 2.
 
 **Completion criterion**: Baseline RTT, 1-stream/4-stream first-second ramp-up, steady-state throughput, retransmits, and 4-layer audit findings are logged.
@@ -54,13 +55,15 @@ Measure the live link between Relay and Landing **before** applying changes:
 
 Apply all applicable layers from [`references/TUNING-MATRIX.md`](references/TUNING-MATRIX.md) in one cohesive pass, skipping only what the host's virtualization restricts:
 
-1. **Layer 1 — Kernel TCP/UDP Stack**:
-   - Load and persist `tcp_bbr` and `sch_fq` (`/etc/modules-load.d/`).
-   - Write persistent sysctl config (`/etc/sysctl.d/99-gsl-proxy-tuning.conf`) sized to the host's RAM and measured RTT (BDP-matched `rmem_max`/`wmem_max`/`tcp_rmem`/`tcp_wmem`, `tcp_slow_start_after_idle=0`, `tcp_notsent_lowat=131072`, `tcp_mtu_probing=1`, `tcp_fastopen=3`, queue/port/keepalive tuning).
-   - Apply `sysctl --system` and switch the live NIC immediately with `tc qdisc replace dev <iface> root fq`.
+1. **Layer 1 — Kernel TCP/UDP Stack & Egress Qdisc**:
+   - Load and persist `tcp_bbr` and `sch_fq` (plus `sch_cake` for rate-limited ports) in `/etc/modules-load.d/`.
+   - Write persistent sysctl config (`/etc/sysctl.d/99-gsl-proxy-tuning.conf`) sized to the host's RAM, RTT, and port bandwidth tier (see [`references/TUNING-MATRIX.md`](references/TUNING-MATRIX.md)): set `tcp_ecn=2` (avoid active `tcp_ecn=1` handshake fallbacks across trans-Pacific carriers), `tcp_slow_start_after_idle=0`, `tcp_mtu_probing=1`, `tcp_fastopen=3`, and tier-matched buffers + `tcp_notsent_lowat` (`131072` for 1G+, `65536` for `<=200M`).
+   - Apply `sysctl --system` and configure the live NIC qdisc:
+     - **Unthrottled / 1G+ port**: `tc qdisc replace dev <iface> root fq`.
+     - **Rate-limited / Policed port (e.g., 100M–500M)**: `tc qdisc replace dev <iface> root cake bandwidth <95-96% cap> rtt <RTT>ms besteffort dual-srchost nat` (fallback: `fq maxrate <96% cap>`) to eliminate policer drop storms.
 2. **Layer 2 — Route Initial Window**:
-   - Raise default route `initcwnd 32 initrwnd 32` to cut 1–2 RTTs on short connections and first-screen/video startup.
-   - Persist via `/etc/network/if-up.d/` or networkd/systemd hook (test writability on LXC; skip cleanly if netlink denies it).
+   - Raise default route `initcwnd` / `initrwnd` (`32` on 1G+ ports; `20` on `<=200M` ports to avoid policer bursts) to cut 1–2 RTTs on short connections and first-screen/video startup.
+   - Persist via a `systemd` oneshot unit (`After=network-online.target`) or `/etc/network/if-up.d/` (test writability on LXC; skip cleanly if netlink denies it).
 3. **Layer 3 — NIC Multi-Core Interrupt Balancing (RPS/RFS)**:
    - On multi-vCPU hosts with a single NIC queue (`Combined: 1`), enable RPS (`rps_cpus` bitmask for all vCPUs) and RFS (`rps_sock_flow_entries`, `rps_flow_cnt`), and persist across reboots.
 4. **Layer 4 — Relay & Landing Proxy Tuning**:
@@ -80,8 +83,8 @@ Apply all applicable layers from [`references/TUNING-MATRIX.md`](references/TUNI
    - While running a 15s 4-stream `iperf3 -R -P 4 -t 15` download, simultaneously run `ping -c 60 -i 0.2` between Relay and Landing.
    - Compare **idle RTT** vs. **loaded avg / P95 / max RTT and jitter** (see [`references/TUNING-MATRIX.md`](references/TUNING-MATRIX.md) for commands and thresholds).
 3. **UDP Business-Rate Jitter & Packet Loss Test (30s)** (LXC-safe, immune to ICMP rate-limiting, directly reflects QUIC/HTTP3/voice/gaming):
-   - Run `iperf3 -c <landing_ip> -u -b 50M -R -t 30` (adjust `-b` to 50M–100M based on link capacity) and record exact **Jitter (ms)** and **Lost/Total (%)**.
-   - Terminate the temporary `iperf3` server immediately after testing.
+   - Scale `-b` to ~30%–40% of port bandwidth (e.g., `30M` on a 100M port; `50M`–`100M` on 500M+/1G+ ports) so the test measures real business quality without saturating a small cap: `iperf3 -c <landing_ip> -u -b <rate> -R -t 30`. Record exact **Jitter (ms)** and **Lost/Total (%)**.
+   - Terminate any temporary `iperf3` server started by this workflow (leave pre-existing user-started services untouched).
 4. **Conditional Long MTR (On-Demand Troubleshooting Only)**:
    - Do **not** spend 3 minutes on idle MTR by default. Run a 1–3 minute MTR (`-c 60` to `-c 180`) only if the tests above show abnormal loss (>0.5%) or latency spikes, or if the user explicitly requests a long MTR.
 
